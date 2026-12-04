@@ -22,6 +22,7 @@ local Citations = require("modules/citations")
 local PagedViewer = require("modules/paged_viewer")
 local DeepSeek = require("modules/deepseek")
 local Notes = require("modules/notes")
+local Overlap = require("modules/overlap")
 local Prompts = require("modules/prompts")
 local TextFormat = require("modules/text_format")
 local Usage = require("modules/usage")
@@ -58,6 +59,7 @@ function AIReadingSummary:init()
     self.deepseek = DeepSeek:new{
         key_file = KEY_FILE,
     }
+    self._overlap_confirmation = nil
     self:onDispatcherRegisterActions()
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
@@ -218,25 +220,35 @@ function AIReadingSummary:_generate_online(before, after, opts)
     self._busy = true
     self.ui:handleEvent(Event:new("CloseReaderMenu"))
 
-    local extracting = InfoMessage:new{
-        text = _("正在识别章节并提取正文…"),
-        dismissable = false,
-    }
-    UIManager:show(extracting)
-    UIManager:forceRePaint()
+    Notification:notify(_("正在整理章节…"))
 
     -- Chapter scanning may use Trapper subprocesses, which require a wrapped coroutine.
     Trapper:wrap(function()
         local ok, chapter_data, chapter_err = pcall(function()
             return Chapters:new(self.ui):range(before, after, opts)
         end)
-        UIManager:close(extracting)
-
         if not ok or not chapter_data then
             self._busy = false
             self:_show_message(_("章节提取失败：") .. tostring(chapter_err or chapter_data), 8)
             return
         end
+        local latest = Notes:new(self.ui):latest()
+        local overlap = Overlap.find(chapter_data.chapters, latest)
+        local request_key = Overlap.request_key(chapter_data.chapters, self:_style_id())
+        local now = os.time()
+        local confirmation = self._overlap_confirmation
+        if #overlap > 0 and not (confirmation and confirmation.key == request_key and now <= confirmation.expires_at) then
+            self._overlap_confirmation = { key = request_key, expires_at = now + 300 }
+            self._busy = false
+            local names = {}
+            for _i, chapter in ipairs(overlap) do names[#names + 1] = chapter.title end
+            local label = table.concat(names, "、")
+            if #label > 64 then label = label:sub(1, 61) .. "…" end
+            Notification:notify(T(_("与最近总结有重合：%1。5 分钟内再次操作将继续总结。"), label), Notification.SOURCE_ALWAYS_SHOW)
+            return
+        end
+        self._overlap_confirmation = nil
+        Notification:notify(_("总结进行中，可继续阅读。"))
         local started, start_err = pcall(self._run_batches, self, chapter_data)
         if not started then
             self._busy = false
@@ -260,20 +272,9 @@ function AIReadingSummary:_run_batches(chapter_data)
         model = nil,
         response_id = nil,
     }
-    local progress
-
     local function step(i)
         local batch = batches[i]
-        local estimated_tokens = math.floor(batch.chars * 0.68 + 700)
-        progress = InfoMessage:new{
-            text = T(
-                _("正在总结（第 %1/%2 批）：%3\n\n本批 %4 个汉字\n预计输入：约 %5 tokens\n\n请保持应用打开。"),
-                i, #batches, batch.label, batch.chars, estimated_tokens
-            ),
-            dismissable = false,
-        }
-        UIManager:show(progress)
-        UIManager:forceRePaint()
+        Notification:notify(T(_("总结 %1/%2：%3"), i, #batches, batch.label))
 
         local messages = Prompts.build_messages(style, batch.label, batch.text, {
             cite = cite,
@@ -284,7 +285,6 @@ function AIReadingSummary:_run_batches(chapter_data)
             max_tokens = style.max_tokens,
             temperature = 0.2,
         }, function(success, result)
-            UIManager:close(progress)
             local handled, err = pcall(function()
                 if not success then
                     logger.warn("ai-reading-summary: DeepSeek failed", result)
@@ -390,6 +390,7 @@ function AIReadingSummary:_save_result(chapter_data, style, batches, state, err,
         cache_miss_tokens = usage.miss,
         anchor_xpointer = chapter_data.current_xpointer,
         current_chapter_title = chapter_data.current_chapter_title,
+        covered_chapters = chapter_data.chapters,
         model = state.model,
         response_id = state.response_id,
         citations = citations,
@@ -427,7 +428,7 @@ function AIReadingSummary:_save_result(chapter_data, style, batches, state, err,
         return
     end
 
-    Notification:notify(T(_("AI 总结完成 · %1 tokens"), usage.total), nil, 5)
+    Notification:notify(_("总结完成"), Notification.SOURCE_ALWAYS_SHOW)
     self:_open_viewer(meta.range_label, note_text, citations)
 end
 
@@ -441,11 +442,12 @@ function AIReadingSummary:_goto_citation(cite)
     end
 end
 
-function AIReadingSummary:_open_viewer(title, text, citations)
+function AIReadingSummary:_open_viewer(title, text, citations, initial_page)
     PagedViewer.show{
         title = title or _("AI 阅读总结"),
         text = text,
         citations = citations,
+        page = initial_page,
         on_goto = function(cite) self:_goto_citation(cite) end,
     }
 end
@@ -457,7 +459,27 @@ function AIReadingSummary:_open_record(record)
         return
     end
     self.ui:handleEvent(Event:new("CloseReaderMenu"))
-    self:_open_viewer(record.range_label, text, record.citations)
+    local initial_page
+    if self:_cite_enabled() and #(record.citations or {}) > 0 then
+        local current_page = self.ui:getCurrentPage()
+        local cite = Overlap.nearest_citation_for_page(record, current_page)
+        if not cite and #(record.covered_chapters or {}) == 0 then
+            local ok, title = pcall(function()
+                local toc = self.ui.toc
+                if not toc then return nil end
+                toc:fillToc()
+                local index = toc:getAccurateTocIndexByXPointer(self.ui.document:getXPointer(), true)
+                local item = index and toc.toc[index]
+                if not item then return nil end
+                return toc:cleanUpTocTitle(item.title or "")
+            end)
+            if ok then
+                cite = Overlap.nearest_citation_for_title(record, title, current_page)
+            end
+        end
+        if cite then initial_page = PagedViewer.find_page_for_citation(text, cite.page) end
+    end
+    self:_open_viewer(record.range_label, text, record.citations, initial_page)
 end
 
 function AIReadingSummary:_open_latest()

@@ -106,6 +106,7 @@ function Notes:save(meta, text)
         citations = meta.citations,
         batch_count = meta.batch_count,
         partial = meta.partial,
+        covered_chapters = meta.covered_chapters,
     }
     data.records[#data.records + 1] = record
     self:_write_index(dir, data)

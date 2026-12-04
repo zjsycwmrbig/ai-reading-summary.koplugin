@@ -230,6 +230,19 @@ local function capacity(face)
     return units, rows
 end
 
+function PagedViewer.find_page_for_citation(text, book_page)
+    local marker = string.format("〔第%d页〕", tonumber(book_page) or -1)
+    text = tostring(text or "")
+    if not text:find(marker, 1, true) then return nil end
+    local face = Font:getFace(FONT_NAME, font_size())
+    local units, rows = capacity(face)
+    local pages = Paginate.pages(text, units, rows)
+    for i, page in ipairs(pages) do
+        if page:find(marker, 1, true) then return i end
+    end
+    return nil
+end
+
 -- opts: title, text, citations (array of {page, xpointer}), on_goto(cite), page (initial)
 function PagedViewer.show(opts)
     local face = Font:getFace(FONT_NAME, font_size())

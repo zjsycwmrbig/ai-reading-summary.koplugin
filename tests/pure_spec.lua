@@ -9,6 +9,7 @@ package.loaded["ui/trapper"] = {
 local Chapters = require("modules/chapters")
 local Prompts = require("modules/prompts")
 local TextFormat = require("modules/text_format")
+local Overlap = require("modules/overlap")
 
 local function assert_eq(actual, expected, message)
     if actual ~= expected then
@@ -75,6 +76,7 @@ assert_eq(result.last.title, "第四章", "range last chapter")
 assert_eq(result.range_label, "第二章 — 第四章", "range label")
 assert_eq(result.current_chapter_title, "第三章", "current chapter")
 assert(result.total_chars > 0, "chapter text extracted")
+assert_eq(result.chapters[1].end_page, 4, "chapter end page stored for overlap detection")
 
 local searched_pattern
 local heading_results = {
@@ -112,6 +114,30 @@ assert_eq(searched_pattern, "第\\s*[0-9]+\\s*章", "heading regex has one escap
 assert_eq(heading_range.count, 1, "heading fallback extracts current chapter")
 assert_eq(heading_range.current_chapter_title, "第 2 章 白帝城", "heading title identified")
 assert(heading_range.total_chars < 100, "heading extraction stays within one chapter")
+
+local repeated = Overlap.find({
+    { title = "第二章", page = 3, end_page = 4, xpointer = "xp2" },
+    { title = "第三章", page = 5, end_page = 6, xpointer = "xp3" },
+}, {
+    covered_chapters = {
+        { title = "第二章", page = 3, end_page = 4, xpointer = "xp2" },
+    },
+})
+assert_eq(#repeated, 1, "overlap identifies previously summarized chapter")
+assert_eq(repeated[1].title, "第二章", "overlap reports repeated chapter")
+assert_eq(Overlap.nearest_citation_for_page({
+    covered_chapters = { { page = 10, end_page = 19 } },
+    citations = { { page = 12 }, { page = 18 } },
+}, 17).page, 18, "nearest citation selected within covered range")
+assert(Overlap.nearest_citation_for_page({
+    covered_chapters = { { page = 10, end_page = 19 } },
+    citations = { { page = 12 }, { page = 18 } },
+}, 25) == nil, "no citation location outside summarized range")
+assert_eq(Overlap.nearest_citation_for_title({
+    range_label = "第二章 — 第四章",
+    citations = { { page = 3 }, { page = 20 } },
+}, "第四章", 18).page, 20, "legacy summary locates by chapter title")
+assert_eq(Overlap.request_key({ { title = "A", xpointer = "xp" } }, "plot"), "plot\nxp", "repeat request key")
 
 print("pure_spec.lua: ok")
 

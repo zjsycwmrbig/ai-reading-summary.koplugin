@@ -131,7 +131,7 @@ function Chapters:_search_heading_items()
             true,
             0x00FF
         )
-    end, "正在扫描章节标题…")
+    end, false)
     if not completed or type(results) ~= "table" or #results == 0 then
         return nil
     end
@@ -208,6 +208,8 @@ function Chapters:_search_range(before, after, opts)
                 index = item.chapter_number,
                 title = title,
                 page = item.page,
+                end_page = next_item and math.max(item.page or 0, next_item.page - 1)
+                    or (self.ui.document.info and self.ui.document.info.number_of_pages),
                 xpointer = item.xpointer,
                 text = text,
                 chars = Paginate.char_count(text),
@@ -237,6 +239,7 @@ function Chapters:_search_range(before, after, opts)
             or string.format("%s — %s", first.title, last.title),
         current_xpointer = self.ui.document:getXPointer(),
         current_chapter_title = headings[current_index].title,
+        current_page = self.ui:getCurrentPage(),
         source = "headings",
     }
 end
@@ -293,6 +296,8 @@ function Chapters:range(before, after, opts)
                     index = full_index,
                     title = self:_chapter_title(item),
                     page = item.page,
+                    end_page = next_item and next_item.page and math.max(item.page or 0, next_item.page - 1)
+                        or (self.ui.document.info and self.ui.document.info.number_of_pages),
                     xpointer = start_xp,
                     text = text,
                     chars = Paginate.char_count(text),
@@ -335,7 +340,39 @@ function Chapters:range(before, after, opts)
         range_label = range_label,
         current_xpointer = self.ui.document:getXPointer(),
         current_chapter_title = self:_chapter_title(items[current_index]),
+        current_page = self.ui:getCurrentPage(),
     }
+end
+
+function Chapters:chapter_for_page(page)
+    page = tonumber(page)
+    if not page then return nil end
+    local items = self:_toc_items()
+    if self:_toc_usable(items) then
+        local current_index
+        for i, item in ipairs(items) do
+            if (item.page or 0) <= page then
+                current_index = i
+            else
+                break
+            end
+        end
+        if current_index then
+            local item = items[current_index]
+            return { title = self:_chapter_title(item), page = item.page, xpointer = self:_chapter_xpointer(item) }
+        end
+    end
+    local headings = self:_search_heading_items()
+    if headings then
+        local current_index
+        for i, item in ipairs(headings) do
+            if (item.page or 0) <= page then current_index = i else break end
+        end
+        if current_index then
+            local item = headings[current_index]
+            return { title = item.title, page = item.page, xpointer = item.xpointer }
+        end
+    end
 end
 
 local function normalize_text(text)

@@ -1,6 +1,7 @@
 local UIManager = require("ui/uimanager")
 local logger = require("logger")
 local rapidjson = require("rapidjson")
+local Trapper = require("ui/trapper")
 
 local DeepSeek = {}
 DeepSeek.__index = DeepSeek
@@ -45,14 +46,16 @@ function DeepSeek:summarize(opts, callback)
 
     UIManager:initLooper()
     if not UIManager.looper then
-        -- Turbo is unavailable on some platforms (e.g. emulator/desktop): use blocking luasocket.
-        UIManager:scheduleIn(0.2, function()
+        -- Keep the desktop fallback off the UI thread as well.
+        Trapper:wrap(function()
+            local completed, result
             local ok, err = pcall(function()
+                completed, result = Trapper:dismissableRunInSubprocess(function()
                 local ltn12 = require("ltn12")
                 local https = require("ssl.https")
                 local chunks = {}
                 local started = os.time()
-                local _r, code = https.request{
+                local response, code, headers, status = https.request{
                     url = self.endpoint,
                     method = "POST",
                     headers = {
@@ -63,28 +66,43 @@ function DeepSeek:summarize(opts, callback)
                     source = ltn12.source.string(body),
                     sink = ltn12.sink.table(chunks),
                 }
-                if code ~= 200 then
-                    callback(false, string.format("DeepSeek 返回 HTTP %s", tostring(code)))
-                    return
+                local response_body = table.concat(chunks)
+                if not code or tonumber(code) ~= 200 then
+                    return {
+                        ok = false,
+                        error = string.format("DeepSeek 返回 HTTP %s", tostring(code or status or response)),
+                    }
                 end
-                local payload = rapidjson.decode(table.concat(chunks))
+                local payload = rapidjson.decode(response_body)
                 local choice = payload and payload.choices and payload.choices[1]
                 local content = choice and choice.message and choice.message.content
                 if not content or content == "" then
-                    callback(false, "DeepSeek 返回了空总结")
-                    return
+                    return { ok = false, error = "DeepSeek 返回了空总结" }
                 end
-                callback(true, {
+                return {
+                    ok = true,
                     content = content,
                     usage = payload.usage or {},
                     model = payload.model or self.model,
                     response_id = payload.id,
                     elapsed_sec = os.time() - started,
-                })
+                }
+                end)
             end)
             if not ok then
-                logger.err("ai-reading-summary: blocking request failed", err)
-                pcall(callback, false, tostring(err))
+                logger.err("ai-reading-summary: desktop request failed", err)
+                callback(false, tostring(err))
+                return
+            end
+            if not completed then
+                callback(false, "DeepSeek 请求已取消")
+            elseif type(result) ~= "table" then
+                callback(false, "无法读取 DeepSeek 响应")
+            elseif not result.ok then
+                callback(false, result.error or "网络请求失败")
+            else
+                result.ok = nil
+                callback(true, result)
             end
         end)
         return
