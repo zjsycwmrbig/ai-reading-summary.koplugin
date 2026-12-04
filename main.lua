@@ -55,6 +55,10 @@ function AIReadingSummary:init()
         return -- reader-only plugin: do nothing in the file manager
     end
     self.settings = LuaSettings:open(SETTINGS_FILE)
+    if self.settings:readSetting("cite_enabled") == nil then
+        self.settings:saveSetting("cite_enabled", true)
+        self.settings:flush()
+    end
     self.usage = Usage:new(USAGE_FILE)
     self.deepseek = DeepSeek:new{
         key_file = KEY_FILE,
@@ -762,7 +766,7 @@ function AIReadingSummary:addToMainMenu(menu_items)
                             end,
                         },
                         {
-                            text = _("原文页码定位（默认关闭）"),
+                            text = _("原文引用与页码定位"),
                             checked_func = function()
                                 return self:_cite_enabled()
                             end,

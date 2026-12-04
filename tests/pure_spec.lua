@@ -23,6 +23,7 @@ assert(not plain:find("##", 1, true), "heading marker removed")
 assert(not plain:find("**", 1, true), "bold marker removed")
 assert(not plain:find("<u>", 1, true), "html marker removed")
 assert(plain:find("关键事件", 1, true), "text retained")
+assert(TextFormat.sanitize_plain("【重点：关键转折】"):find("【重点：关键转折】", 1, true), "important marker remains plain text")
 assert(plain:find("　　・ 第一项", 1, true), "list rendered as indentation")
 
 local style = Prompts.get_style("plot")
@@ -31,6 +32,9 @@ local messages = Prompts.build_messages(style, "第3-5章", "正文")
 assert_eq(#messages, 2, "message count")
 assert(messages[1].content:find("输出必须是纯文本", 1, true), "plain text system prompt")
 assert(messages[2].content:find("第3-5章", 1, true), "range in prompt")
+assert(messages[1].content:find("【重点：", 1, true), "important marker in system prompt")
+assert(messages[2].content:find("【重点：", 1, true), "important marker declared in system prompt")
+assert(not messages[2].content:find("需要记住", 1, true), "removed remember section")
 
 local items = {
     { title = "第一章", depth = 1, page = 1, xpointer = "xp1" },
@@ -181,7 +185,12 @@ do
     })
     assert(msgs[2].content:find("【原文：", 1, true), "cite instruction")
     assert(msgs[2].content:find("第 2 批", 1, true), "batch header")
-    assert(not Prompts.build_messages(style, "范围", "正文")[2].content:find("原文定位", 1, true), "cite off by default")
+    assert(not Prompts.build_messages(style, "范围", "正文")[2].content:find("原文定位", 1, true), "citation prompt follows explicit setting")
+    for _i, style_id in ipairs({ "plot", "characters", "clues" }) do
+        local cited = Prompts.build_messages(Prompts.get_style(style_id), "范围", "正文", { cite = true })
+        assert(cited[2].content:find("【原文：", 1, true), style_id .. " requests citations")
+        assert(cited[2].content:find("原文定位要求", 1, true), style_id .. " says to cite explicitly")
+    end
     print("batching/paging/citations: ok")
 end
 
