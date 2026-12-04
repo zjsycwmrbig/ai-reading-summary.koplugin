@@ -1,4 +1,41 @@
 local TextFormat = {}
+local CLOSING_BRACKET = "】"
+
+local function trim_ascii_space(text)
+    local first, last = 1, #text
+    while first <= last do
+        local byte = text:byte(first)
+        if byte ~= 9 and byte ~= 10 and byte ~= 13 and byte ~= 32 then break end
+        first = first + 1
+    end
+    while last >= first do
+        local byte = text:byte(last)
+        if byte ~= 9 and byte ~= 10 and byte ~= 13 and byte ~= 32 then break end
+        last = last - 1
+    end
+    return text:sub(first, last)
+end
+
+local function strip_wrapped_marker(text, prefix)
+    local output, position = {}, 1
+    while position <= #text do
+        local start_at = text:find(prefix, position, true)
+        if not start_at then
+            output[#output + 1] = text:sub(position)
+            break
+        end
+        local content_at = start_at + #prefix
+        local close_at = text:find(CLOSING_BRACKET, content_at, true)
+        if not close_at then
+            output[#output + 1] = text:sub(position)
+            break
+        end
+        output[#output + 1] = text:sub(position, start_at - 1)
+        output[#output + 1] = trim_ascii_space(text:sub(content_at, close_at - 1))
+        position = close_at + #CLOSING_BRACKET
+    end
+    return table.concat(output)
+end
 
 local function normalize_newlines(text)
     text = tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
@@ -22,6 +59,9 @@ function TextFormat.sanitize_plain(text)
     text = text:gsub("%*", "")
     text = text:gsub("%[([^%]]+)%]%([^%)]+%)", "%1")
     text = text:gsub("</?%a+[^>]*>", "")
+    text = strip_wrapped_marker(text, "【重点：")
+    text = strip_wrapped_marker(text, "【重点:")
+    text = text:gsub("【重点】", "")
 
     local lines = {}
     for line in text:gmatch("([^\n]*)\n?") do

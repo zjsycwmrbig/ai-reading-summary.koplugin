@@ -3,8 +3,33 @@ local Citations = {}
 
 local OPEN, CLOSE = "【原文：", "】"
 
+local PEOPLE_SECTIONS = {
+    ["人物与关系"] = true,
+    ["人物关系概览"] = true,
+    ["主要人物"] = true,
+    ["关系变化"] = true,
+    ["人物介绍"] = true,
+    ["人物状态"] = true,
+    ["角色介绍"] = true,
+    ["角色关系"] = true,
+    ["仍待观察"] = true,
+}
+
+local SECTION_HEADINGS = {
+    ["一句话回顾"] = true,
+    ["重点事件"] = true,
+    ["后续关注"] = true,
+    ["核心信息"] = true,
+    ["已经确认"] = true,
+    ["仍被隐瞒"] = true,
+    ["伏笔与回收"] = true,
+    ["已回收"] = true,
+    ["尚未回收"] = true,
+    ["继续阅读时注意"] = true,
+}
+
 local function normalize(quote)
-    quote = tostring(quote):gsub("^%s+", ""):gsub("%s+$", "")
+    quote = tostring(quote):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
     quote = quote:gsub("^[“”\"'「『]+", ""):gsub("[“”\"'」』]+$", "")
     quote = quote:gsub("…+$", ""):gsub("%.%.%.+$", "")
     return quote
@@ -23,6 +48,33 @@ function Citations.extract(body)
     return quotes
 end
 
+local function heading_key(line)
+    local key = tostring(line):gsub("^%s+", ""):gsub("%s+$", "")
+    key = key:gsub("^%d+[%.、]%s*", "")
+    key = key:gsub("[：:]+$", "")
+    return key
+end
+
+-- Remove source markers from character sections while retaining citations in
+-- event and clue sections.
+function Citations.remove_from_people_sections(body)
+    local in_people = false
+    local lines = {}
+    for line in (tostring(body) .. "\n"):gmatch("(.-)\n") do
+        local key = heading_key(line)
+        if PEOPLE_SECTIONS[key] or key:match("^人物与关系[（(]") then
+            in_people = true
+        elseif SECTION_HEADINGS[key] then
+            in_people = false
+        end
+        if in_people then
+            line = line:gsub("[ \t]*【原文：.-】", ""):gsub("[ \t]+$", "")
+        end
+        lines[#lines + 1] = line
+    end
+    return table.concat(lines, "\n")
+end
+
 -- locations: map quote -> { page = n, xpointer = "..." } (missing = not found)
 -- Returns new body and array of {page, xpointer, quote} (unique per page).
 function Citations.apply(body, locations)
@@ -39,7 +91,7 @@ function Citations.apply(body, locations)
         end
         return ""
     end
-    local out = tostring(body):gsub("%s*【原文：(.-)】", function(raw)
+    local out = tostring(body):gsub("[ \t]*【原文：(.-)】", function(raw)
         local r = repl(raw)
         return r ~= "" and (" " .. r) or ""
     end)

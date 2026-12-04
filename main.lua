@@ -327,7 +327,7 @@ function AIReadingSummary:_run_batches(chapter_data)
     step(1)
 end
 
-AIReadingSummary._CITE_STRIP = "%s*【原文：.-】"
+AIReadingSummary._CITE_STRIP = "[ \t]*【原文：.-】"
 
 function AIReadingSummary:_finish_batches(chapter_data, style, batches, state, err, done_count)
     if done_count < 1 then
@@ -362,7 +362,10 @@ function AIReadingSummary:_save_result(chapter_data, style, batches, state, err,
     end
 
     local citations = {}
-    if self:_cite_enabled() then
+    if style.id == "characters" then
+        body = body:gsub(self._CITE_STRIP, "")
+    elseif self:_cite_enabled() then
+        body = Citations.remove_from_people_sections(body)
         local quotes = Citations.extract(body)
         local ok_loc, located = pcall(function()
             return Chapters:new(self.ui):locate_quotes(quotes, chapter_data.chapters)
