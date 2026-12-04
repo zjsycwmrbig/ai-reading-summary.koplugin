@@ -130,12 +130,17 @@ end
 
 local CITE_INSTRUCTION = [[
 
-原文定位要求：
+原文定位要求（必须执行）：
 原文定位只用于非人物板块。在关键事件、线索、伏笔或非人物结论的末尾，附上一个定位标记，格式严格为：【原文：从所给正文中逐字摘抄的 6 到 12 个汉字】
 摘抄必须与正文完全一致，不得改写、省略或加省略号。摘录在正文中出现的位置必须对应这条总结的先后顺序，引用较早原文的总结项必须排在引用较晚原文的总结项之前。
-人物与关系、人物关系概览、主要人物、关系变化、仍待观察，以及任何人物状态和关系描述，一律不要附原文定位标记，也不要附页码。
+是否允许引用按所在板块判断，不按句子是否提到人物判断。重点事件、后续关注、线索和伏笔板块中即使涉及人物，也应正常附引用；只有人物与关系、人物关系概览、主要人物、关系变化、仍待观察这些人物板块内部禁止附引用。
+只要存在可可靠摘抄的非人物条目，就必须至少为其中一条附引用；不要因为部分条目难定位就全部省略。优先给关键事件和线索各附一条。
 只从当前批次正文摘录，不得引用前批总结或其他批次的内容。若一条总结没有可靠的逐字引用，不得为它编造定位标记。
 没有把握逐字摘抄时，不要附原文标记。不要使用强调标记替代原文定位标记。]]
+
+local CITATION_REPAIR_SYSTEM_PROMPT = [[
+你只负责为已经生成的中文小说总结补充原文定位标记，不重新总结，不改写总结内容。
+]]
 
 -- opts: { cite = bool, batch = { index, total, prior } }
 function Prompts.build_messages(style, range_label, chapter_text, opts)
@@ -158,6 +163,33 @@ function Prompts.build_messages(style, range_label, chapter_text, opts)
     )
     return {
         { role = "system", content = SYSTEM_PROMPT },
+        { role = "user", content = user },
+    }
+end
+
+function Prompts.build_citation_repair_messages(chapter_text, summary_text)
+    local instruction = [[
+修订下面的现有总结，只在允许的板块补充原文定位标记。
+
+必须遵守：
+1. 保留现有总结的全部文字、标题、编号、顺序、空行和缩进，不改写、不删减、不新增总结内容；
+2. 只在重点事件、后续关注、线索、伏笔等非人物板块中补充：【原文：从所给正文中逐字摘抄的 6 到 12 个汉字】；
+3. 人物与关系、人物关系概览、主要人物、关系变化、仍待观察等人物板块内部不要出现任何原文定位标记；
+4. 是否允许引用看板块，不看句子是否提到人物。重点事件中即使涉及人物，也可以且应当附引用；
+5. 只要存在可可靠定位的非人物条目，就至少补充一条引用；优先补充在靠前的关键事件上；
+6. 摘抄必须与所给正文完全一致，不得改写、拼接或省略；不要编造；
+7. 只输出修订后的完整总结，不要解释修订过程。
+]]
+    local user = table.concat({
+        instruction,
+        "【所给正文】",
+        chapter_text,
+        "",
+        "【现有总结】",
+        summary_text,
+    }, "\n")
+    return {
+        { role = "system", content = SYSTEM_PROMPT .. "\n\n" .. CITATION_REPAIR_SYSTEM_PROMPT },
         { role = "user", content = user },
     }
 end

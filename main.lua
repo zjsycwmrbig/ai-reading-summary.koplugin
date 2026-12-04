@@ -288,6 +288,32 @@ function AIReadingSummary:_run_batches(chapter_data)
             cite = cite,
             batch = { index = i, total = #batches, prior = state.prior },
         })
+
+        local function accumulate_usage(result)
+            local usage = result.usage or {}
+            state.usage.prompt = state.usage.prompt + number_or_zero(usage.prompt_tokens)
+            state.usage.completion = state.usage.completion + number_or_zero(usage.completion_tokens)
+            state.usage.total = state.usage.total + number_or_zero(usage.total_tokens)
+            state.usage.hit = state.usage.hit + number_or_zero(usage.prompt_cache_hit_tokens)
+            state.usage.miss = state.usage.miss + number_or_zero(usage.prompt_cache_miss_tokens)
+            state.usage.elapsed = state.usage.elapsed + number_or_zero(result.elapsed_sec)
+            state.model = result.model or state.model
+            state.response_id = result.response_id or state.response_id
+        end
+
+        local function store_body(body)
+            state.segments[i] = body
+            -- keep only the tail as context for the next batch
+            local tail = body
+            if #tail > 6000 then tail = tail:sub(-6000) end
+            state.prior = tail:gsub(self._CITE_STRIP, "")
+            if i < #batches then
+                step(i + 1)
+            else
+                self:_finish_batches(chapter_data, style, batches, state, nil, i)
+            end
+        end
+
         self.deepseek:summarize({
             messages = messages,
             max_tokens = style.max_tokens,
@@ -299,26 +325,43 @@ function AIReadingSummary:_run_batches(chapter_data)
                     self:_finish_batches(chapter_data, style, batches, state, tostring(result), i - 1)
                     return
                 end
-                local usage = result.usage or {}
-                state.usage.prompt = state.usage.prompt + number_or_zero(usage.prompt_tokens)
-                state.usage.completion = state.usage.completion + number_or_zero(usage.completion_tokens)
-                state.usage.total = state.usage.total + number_or_zero(usage.total_tokens)
-                state.usage.hit = state.usage.hit + number_or_zero(usage.prompt_cache_hit_tokens)
-                state.usage.miss = state.usage.miss + number_or_zero(usage.prompt_cache_miss_tokens)
-                state.usage.elapsed = state.usage.elapsed + number_or_zero(result.elapsed_sec)
-                state.model = result.model or state.model
-                state.response_id = result.response_id or state.response_id
+                accumulate_usage(result)
                 local body = TextFormat.sanitize_plain(result.content)
-                state.segments[i] = body
-                -- keep only the tail as context for the next batch
-                local tail = body
-                if #tail > 6000 then tail = tail:sub(-6000) end
-                state.prior = tail:gsub(self._CITE_STRIP, "")
-                if i < #batches then
-                    step(i + 1)
-                else
-                    self:_finish_batches(chapter_data, style, batches, state, nil, i)
+
+                if cite and style.id ~= "characters" and #Citations.extract(body) == 0 then
+                    logger.info("ai-reading-summary: no citations, requesting repair", i, #batches)
+                    if #batches > 1 then
+                        Toast.show(T(_("补充引用 · 第 %1/%2 批 · 共 %3 章"), i, #batches, chapter_data.count))
+                    else
+                        Toast.show(T(_("补充引用 · 共 %1 章 · %2"), chapter_data.count, batch.label))
+                    end
+                    self.deepseek:summarize({
+                        messages = Prompts.build_citation_repair_messages(batch.text, body),
+                        max_tokens = style.max_tokens,
+                        temperature = 0,
+                    }, function(repair_success, repair_result)
+                        local repaired, repair_err = pcall(function()
+                            if repair_success then
+                                accumulate_usage(repair_result)
+                                local repaired_body = TextFormat.sanitize_plain(repair_result.content)
+                                local eligible_body = Citations.remove_from_people_sections(repaired_body)
+                                if #Citations.extract(eligible_body) > 0 then
+                                    body = repaired_body
+                                end
+                            else
+                                logger.warn("ai-reading-summary: citation repair failed", repair_result)
+                            end
+                            store_body(body)
+                        end)
+                        if not repaired then
+                            logger.err("ai-reading-summary: citation repair handling failed", repair_err)
+                            self._busy = false
+                            self:_show_message(T(_("AI 总结失败（共 %1 章）：%2"), chapter_data.count, tostring(repair_err)), 9)
+                        end
+                    end)
+                    return
                 end
+                store_body(body)
             end)
             if not handled then
                 logger.err("ai-reading-summary: batch handling failed", err)

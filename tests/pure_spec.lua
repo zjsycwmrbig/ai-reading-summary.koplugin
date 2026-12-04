@@ -196,9 +196,14 @@ do
         local cited = Prompts.build_messages(Prompts.get_style(style_id), "范围", "正文", { cite = true })
         assert(cited[2].content:find("【原文：", 1, true), style_id .. " requests citations")
         assert(cited[2].content:find("原文定位要求", 1, true), style_id .. " says to cite explicitly")
+        assert(cited[2].content:find("不按句子是否提到人物判断", 1, true), style_id .. " uses section-based citation rules")
     end
     local character_cited = Prompts.build_messages(Prompts.get_style("characters"), "范围", "正文", { cite = true })
     assert(not character_cited[2].content:find("【原文：", 1, true), "character style never requests citations")
+    local repair = Prompts.build_citation_repair_messages("原文正文", "现有总结")
+    assert(repair[2].content:find("现有总结", 1, true), "citation repair includes summary")
+    assert(repair[2].content:find("至少补充一条引用", 1, true), "citation repair requires a citation")
+    assert(repair[2].content:find("不改写、不删减、不新增", 1, true), "citation repair preserves summary text")
     print("batching/paging/citations: ok")
 end
 
