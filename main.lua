@@ -224,7 +224,7 @@ function AIReadingSummary:_generate_online(before, after, opts)
     self._busy = true
     self.ui:handleEvent(Event:new("CloseReaderMenu"))
 
-    Toast.show(_("整理章节…"))
+    Toast.show(_("整理章节与总结范围…"))
 
     -- Chapter scanning may use Trapper subprocesses, which require a wrapped coroutine.
     Trapper:wrap(function()
@@ -248,16 +248,16 @@ function AIReadingSummary:_generate_online(before, after, opts)
             for _i, chapter in ipairs(overlap) do names[#names + 1] = chapter.title end
             local label = table.concat(names, "、")
             if #label > 64 then label = label:sub(1, 61) .. "…" end
-            Toast.show(T(_("重复章节：%1，再试一次继续"), label), 5)
+            Toast.show(T(_("本次共 %1 章 · 重复：%2；再试一次继续"), chapter_data.count, label), 5)
             return
         end
         self._overlap_confirmation = nil
-        Toast.show(_("总结中，可继续阅读"))
+        Toast.show(T(_("正在总结 · 共 %1 章 · %2"), chapter_data.count, chapter_data.range_label))
         local started, start_err = pcall(self._run_batches, self, chapter_data)
         if not started then
             self._busy = false
             logger.err("ai-reading-summary: request setup failed", start_err)
-            self:_show_message(_("AI 总结失败：") .. tostring(start_err), 9)
+            self:_show_message(T(_("AI 总结启动失败（共 %1 章）：%2"), chapter_data.count, tostring(start_err)), 9)
         end
     end)
 end
@@ -278,7 +278,11 @@ function AIReadingSummary:_run_batches(chapter_data)
     }
     local function step(i)
         local batch = batches[i]
-        Toast.show(T(_("总结 %1/%2"), i, #batches))
+        if #batches > 1 then
+            Toast.show(T(_("第 %1/%2 批 · 共 %3 章 · %4"), i, #batches, chapter_data.count, batch.label))
+        else
+            Toast.show(T(_("生成中 · 共 %1 章 · %2"), chapter_data.count, batch.label))
+        end
 
         local messages = Prompts.build_messages(style, batch.label, batch.text, {
             cite = cite,
@@ -319,7 +323,7 @@ function AIReadingSummary:_run_batches(chapter_data)
             if not handled then
                 logger.err("ai-reading-summary: batch handling failed", err)
                 self._busy = false
-                self:_show_message(_("AI 总结失败：") .. tostring(err), 9)
+                self:_show_message(T(_("AI 总结失败（共 %1 章）：%2"), chapter_data.count, tostring(err)), 9)
             end
         end)
     end
@@ -332,7 +336,7 @@ AIReadingSummary._CITE_STRIP = "[ \t]*【原文：.-】"
 function AIReadingSummary:_finish_batches(chapter_data, style, batches, state, err, done_count)
     if done_count < 1 then
         self._busy = false
-        self:_show_message(_("AI 总结失败：") .. tostring(err), 9)
+        self:_show_message(T(_("AI 总结失败（共 %1 章）：%2"), chapter_data.count, tostring(err)), 9)
         return
     end
     -- Locating quotes uses a Trapper subprocess, so run inside a wrapped coroutine.
@@ -341,7 +345,7 @@ function AIReadingSummary:_finish_batches(chapter_data, style, batches, state, e
         self._busy = false
         if not ok then
             logger.err("ai-reading-summary: finish failed", e)
-            self:_show_message(_("保存总结失败：") .. tostring(e), 9)
+            self:_show_message(T(_("保存总结失败（共 %1 章）：%2"), chapter_data.count, tostring(e)), 9)
         end
     end)
 end
@@ -435,7 +439,11 @@ function AIReadingSummary:_save_result(chapter_data, style, batches, state, err,
         return
     end
 
-    Toast.show(_("总结完成"))
+    if err then
+        Toast.show(T(_("已保存部分总结 · 共 %1 章 · 完成 %2/%3 批"), chapter_data.count, done_count, #batches))
+    else
+        Toast.show(T(_("总结完成 · 共 %1 章 · %2"), chapter_data.count, chapter_data.range_label))
+    end
     self:_open_viewer(meta.range_label, note_text, citations)
 end
 
