@@ -1,0 +1,6 @@
+*.luac
+.DS_Store
+*.key
+*.json
+*.txt
+!.gitignore
