@@ -6,7 +6,6 @@ local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("luasettings")
 local NetworkMgr = require("ui/network/manager")
-local Notification = require("ui/widget/notification")
 local TextViewer = require("ui/widget/textviewer")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
@@ -25,6 +24,7 @@ local Notes = require("modules/notes")
 local Overlap = require("modules/overlap")
 local Prompts = require("modules/prompts")
 local TextFormat = require("modules/text_format")
+local Toast = require("modules/toast")
 local Usage = require("modules/usage")
 
 local DATA_DIR = DataStorage:getFullDataDir() or DataStorage:getDataDir()
@@ -224,7 +224,7 @@ function AIReadingSummary:_generate_online(before, after, opts)
     self._busy = true
     self.ui:handleEvent(Event:new("CloseReaderMenu"))
 
-    Notification:notify(_("正在整理章节…"))
+    Toast.show(_("整理章节…"))
 
     -- Chapter scanning may use Trapper subprocesses, which require a wrapped coroutine.
     Trapper:wrap(function()
@@ -248,11 +248,11 @@ function AIReadingSummary:_generate_online(before, after, opts)
             for _i, chapter in ipairs(overlap) do names[#names + 1] = chapter.title end
             local label = table.concat(names, "、")
             if #label > 64 then label = label:sub(1, 61) .. "…" end
-            Notification:notify(T(_("与最近总结有重合：%1。5 分钟内再次操作将继续总结。"), label), Notification.SOURCE_ALWAYS_SHOW)
+            Toast.show(T(_("重复章节：%1，再试一次继续"), label), 5)
             return
         end
         self._overlap_confirmation = nil
-        Notification:notify(_("总结进行中，可继续阅读。"))
+        Toast.show(_("总结中，可继续阅读"))
         local started, start_err = pcall(self._run_batches, self, chapter_data)
         if not started then
             self._busy = false
@@ -278,7 +278,7 @@ function AIReadingSummary:_run_batches(chapter_data)
     }
     local function step(i)
         local batch = batches[i]
-        Notification:notify(T(_("总结 %1/%2：%3"), i, #batches, batch.label))
+        Toast.show(T(_("总结 %1/%2"), i, #batches))
 
         local messages = Prompts.build_messages(style, batch.label, batch.text, {
             cite = cite,
@@ -432,7 +432,7 @@ function AIReadingSummary:_save_result(chapter_data, style, batches, state, err,
         return
     end
 
-    Notification:notify(_("总结完成"), Notification.SOURCE_ALWAYS_SHOW)
+    Toast.show(_("总结完成"))
     self:_open_viewer(meta.range_label, note_text, citations)
 end
 
