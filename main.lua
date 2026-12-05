@@ -6,6 +6,7 @@ local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("luasettings")
 local NetworkMgr = require("ui/network/manager")
+local SpinWidget = require("ui/widget/spinwidget")
 local TextViewer = require("ui/widget/textviewer")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
@@ -23,6 +24,8 @@ local DeepSeek = require("modules/deepseek")
 local Notes = require("modules/notes")
 local Overlap = require("modules/overlap")
 local Prompts = require("modules/prompts")
+local HtmlFormat = require("modules/html_format")
+local HtmlViewer = require("modules/html_viewer")
 local TextFormat = require("modules/text_format")
 local Toast = require("modules/toast")
 local Usage = require("modules/usage")
@@ -32,6 +35,11 @@ local SETTINGS_FILE = DATA_DIR .. "/settings/ai_reading_summary.lua"
 local KEY_FILE = DATA_DIR .. "/settings/ai_reading_summary.key"
 local USAGE_FILE = DATA_DIR .. "/settings/ai_reading_summary_usage.json"
 local DEFAULT_MAX_INPUT_CHARS = 60000
+local DEFAULT_OVERLAP_CONFIRM_SECONDS = 10
+local DEFAULT_FONT_SIZE = 26
+local DEFAULT_VIEWER_PADDING = 4
+local DEFAULT_PRIOR_CONTEXT_CHAPTERS = 3
+local DEFAULT_PRIOR_CONTEXT_CHARS = 4000
 
 local AIReadingSummary = WidgetContainer:extend{
     name = "ai_reading_summary",
@@ -94,6 +102,43 @@ end
 function AIReadingSummary:_max_input_chars()
     return tonumber(self.settings:readSetting("max_input_chars", DEFAULT_MAX_INPUT_CHARS))
         or DEFAULT_MAX_INPUT_CHARS
+end
+
+function AIReadingSummary:_overlap_confirm_seconds()
+    local val = tonumber(self.settings:readSetting("overlap_confirm_seconds", DEFAULT_OVERLAP_CONFIRM_SECONDS))
+    if not val or val < 0 then
+        return DEFAULT_OVERLAP_CONFIRM_SECONDS
+    end
+    return val
+end
+
+function AIReadingSummary:_font_size()
+    local val = tonumber(self.settings:readSetting("viewer_font_size"))
+        or (G_reader_settings and tonumber(G_reader_settings:readSetting("ai_summary_font_size")))
+        or DEFAULT_FONT_SIZE
+    return math.max(14, math.min(40, math.floor(val)))
+end
+
+function AIReadingSummary:_viewer_padding()
+    local val = tonumber(self.settings:readSetting("viewer_padding", DEFAULT_VIEWER_PADDING))
+    if not val or val < 0 then return DEFAULT_VIEWER_PADDING end
+    return math.min(32, math.floor(val))
+end
+
+function AIReadingSummary:_prior_context_enabled()
+    return not self.settings:isFalse("prior_context_enabled")
+end
+
+function AIReadingSummary:_prior_context_chapters()
+    local val = tonumber(self.settings:readSetting("prior_context_chapters", DEFAULT_PRIOR_CONTEXT_CHAPTERS))
+    if not val or val < 1 then return DEFAULT_PRIOR_CONTEXT_CHAPTERS end
+    return math.min(10, math.floor(val))
+end
+
+function AIReadingSummary:_prior_context_chars()
+    local val = tonumber(self.settings:readSetting("prior_context_chars", DEFAULT_PRIOR_CONTEXT_CHARS))
+    if not val or val < 500 then return DEFAULT_PRIOR_CONTEXT_CHARS end
+    return math.min(20000, math.floor(val))
 end
 
 function AIReadingSummary:_show_message(text, timeout)
@@ -242,7 +287,7 @@ function AIReadingSummary:_generate_online(before, after, opts)
         local now = os.time()
         local confirmation = self._overlap_confirmation
         if #overlap > 0 and not (confirmation and confirmation.key == request_key and now <= confirmation.expires_at) then
-            self._overlap_confirmation = { key = request_key, expires_at = now + 300 }
+            self._overlap_confirmation = { key = request_key, expires_at = now + self:_overlap_confirm_seconds() }
             self._busy = false
             local names = {}
             for _i, chapter in ipairs(overlap) do names[#names + 1] = chapter.title end
@@ -252,8 +297,27 @@ function AIReadingSummary:_generate_online(before, after, opts)
             return
         end
         self._overlap_confirmation = nil
+        local prior_background
+        if self:_prior_context_enabled() then
+            local notes = Notes:new(self.ui)
+            local ok_bg, bg = pcall(function()
+                return Overlap.collect_prior_context(notes:list(), chapter_data.chapters, {
+                    max_chapters = self:_prior_context_chapters(),
+                    max_chars = self:_prior_context_chars(),
+                    read_text = function(path) return notes:read(path) end,
+                    clean_text = function(raw, rec)
+                        return HtmlFormat.extract_summary_body(raw, rec.format == "html")
+                    end,
+                })
+            end)
+            if ok_bg then
+                prior_background = bg
+            else
+                logger.warn("ai-reading-summary: collect prior context failed", bg)
+            end
+        end
         Toast.show(T(_("正在总结 · 共 %1 章 · %2"), chapter_data.count, chapter_data.range_label))
-        local started, start_err = pcall(self._run_batches, self, chapter_data)
+        local started, start_err = pcall(self._run_batches, self, chapter_data, prior_background)
         if not started then
             self._busy = false
             logger.err("ai-reading-summary: request setup failed", start_err)
@@ -263,7 +327,7 @@ function AIReadingSummary:_generate_online(before, after, opts)
 end
 
 -- Summarize batch by batch (each batch fits the input limit), appending results.
-function AIReadingSummary:_run_batches(chapter_data)
+function AIReadingSummary:_run_batches(chapter_data, prior_background)
     local style = self:_style()
     local cite = self:_cite_enabled()
     local batches = Batching.build(chapter_data.chapters, self:_max_input_chars())
@@ -287,6 +351,7 @@ function AIReadingSummary:_run_batches(chapter_data)
         local messages = Prompts.build_messages(style, batch.label, batch.text, {
             cite = cite,
             batch = { index = i, total = #batches, prior = state.prior },
+            prior_background = prior_background,
         })
 
         local function accumulate_usage(result)
@@ -306,7 +371,7 @@ function AIReadingSummary:_run_batches(chapter_data)
             -- keep only the tail as context for the next batch
             local tail = body
             if #tail > 6000 then tail = tail:sub(-6000) end
-            state.prior = tail:gsub(self._CITE_STRIP, "")
+            state.prior = HtmlFormat.to_text(Citations.strip_all(tail))
             if i < #batches then
                 step(i + 1)
             else
@@ -326,26 +391,37 @@ function AIReadingSummary:_run_batches(chapter_data)
                     return
                 end
                 accumulate_usage(result)
-                local body = TextFormat.sanitize_plain(result.content)
+                local body = HtmlFormat.sanitize(result.content)
 
-                if cite and style.id ~= "characters" and #Citations.extract(body) == 0 then
-                    logger.info("ai-reading-summary: no citations, requesting repair", i, #batches)
+                local eligible_body = Citations.remove_from_people_sections(body)
+                local event_total, event_missing = Citations.audit_event_citations(eligible_body)
+                local eligible_quotes = #Citations.extract(eligible_body)
+                local needs_repair = cite
+                    and (event_missing > 0 or (event_total == 0 and eligible_quotes == 0))
+
+                if needs_repair then
+                    logger.info(
+                        "ai-reading-summary: incomplete citations, requesting repair",
+                        i, #batches, "missing", event_missing, "total", event_total
+                    )
                     if #batches > 1 then
                         Toast.show(T(_("补充引用 · 第 %1/%2 批 · 共 %3 章"), i, #batches, chapter_data.count))
                     else
                         Toast.show(T(_("补充引用 · 共 %1 章 · %2"), chapter_data.count, batch.label))
                     end
                     self.deepseek:summarize({
-                        messages = Prompts.build_citation_repair_messages(batch.text, body),
+                        messages = Prompts.build_citation_repair_messages(batch.text, body, style.id),
                         max_tokens = style.max_tokens,
                         temperature = 0,
                     }, function(repair_success, repair_result)
                         local repaired, repair_err = pcall(function()
                             if repair_success then
                                 accumulate_usage(repair_result)
-                                local repaired_body = TextFormat.sanitize_plain(repair_result.content)
-                                local eligible_body = Citations.remove_from_people_sections(repaired_body)
-                                if #Citations.extract(eligible_body) > 0 then
+                                local repaired_body = HtmlFormat.sanitize(repair_result.content)
+                                local repaired_eligible = Citations.remove_from_people_sections(repaired_body)
+                                local _rep_total, rep_missing = Citations.audit_event_citations(repaired_eligible)
+                                local rep_quotes = #Citations.extract(repaired_eligible)
+                                if rep_quotes > eligible_quotes or (event_missing > 0 and rep_missing < event_missing) then
                                     body = repaired_body
                                 end
                             else
@@ -374,8 +450,6 @@ function AIReadingSummary:_run_batches(chapter_data)
     step(1)
 end
 
-AIReadingSummary._CITE_STRIP = "[ \t]*【原文：.-】"
-
 function AIReadingSummary:_finish_batches(chapter_data, style, batches, state, err, done_count)
     if done_count < 1 then
         self._busy = false
@@ -400,32 +474,31 @@ function AIReadingSummary:_save_result(chapter_data, style, batches, state, err,
     else
         local parts = {}
         for i = 1, done_count do
-            parts[#parts + 1] = string.format("── 第 %d/%d 批：%s ──\n\n%s", i, #batches, batches[i].label, state.segments[i])
+            parts[#parts + 1] = string.format(
+                "<h3>第 %d/%d 批：%s</h3>\n%s",
+                i, #batches, HtmlFormat.escape(batches[i].label), state.segments[i]
+            )
         end
-        body = table.concat(parts, "\n\n")
+        body = table.concat(parts, "\n")
     end
     if err then
-        body = body .. string.format("\n\n（后续批次未完成：%s）", err)
+        body = body .. string.format("\n<p>（后续批次未完成：%s）</p>", HtmlFormat.escape(err))
     end
 
     local citations = {}
-    if style.id == "characters" then
-        body = body:gsub(self._CITE_STRIP, "")
-    elseif self:_cite_enabled() then
-        body = Citations.remove_from_people_sections(body)
-        local quotes = Citations.extract(body)
-        local ok_loc, located = pcall(function()
-            return Chapters:new(self.ui):locate_quotes(quotes, chapter_data.chapters)
-        end)
-        if not ok_loc then
-            logger.err("ai-reading-summary: locate failed", located)
-            located = {}
-        end
-        logger.info("ai-reading-summary: citation quotes", #quotes)
-        body, citations = Citations.apply(body, located)
-    else
-        body = body:gsub(self._CITE_STRIP, "")
+    body = Citations.remove_from_people_sections(body)
+    local quotes = Citations.extract(body)
+    local ok_loc, located = pcall(function()
+        return Chapters:new(self.ui):locate_quotes(quotes, chapter_data.chapters)
+    end)
+    if not ok_loc then
+        logger.err("ai-reading-summary: locate failed", located)
+        located = {}
     end
+    local located_count = 0
+    for _k in pairs(located) do located_count = located_count + 1 end
+    logger.info("ai-reading-summary: citation quotes", #quotes, "located", located_count)
+    body, citations = Citations.apply(body, located, true)
 
     local usage = state.usage
     local created_at = os.date("%Y-%m-%d %H:%M:%S")
@@ -451,10 +524,11 @@ function AIReadingSummary:_save_result(chapter_data, style, batches, state, err,
         batch_count = #batches,
         partial = err and true or nil,
     }
-    local note_text = TextFormat.build_note(meta, body)
+    local html_note = HtmlFormat.build_document(meta, body)
+    local note_text = TextFormat.build_note(meta, HtmlFormat.to_text(body))
 
     local saved, save_result = pcall(function()
-        return Notes:new(self.ui):save(meta, note_text)
+        return Notes:new(self.ui):save(meta, note_text, html_note)
     end)
 
     self.usage:record{
@@ -478,7 +552,7 @@ function AIReadingSummary:_save_result(chapter_data, style, batches, state, err,
 
     if not saved then
         logger.err("ai-reading-summary: cannot save note", save_result)
-        self:_open_viewer(_("AI 阅读总结（保存失败，临时显示）"), note_text, citations)
+        self:_open_html(html_note, citations)
         return
     end
 
@@ -487,7 +561,7 @@ function AIReadingSummary:_save_result(chapter_data, style, batches, state, err,
     else
         Toast.show(T(_("总结完成 · 共 %1 章 · %2"), chapter_data.count, chapter_data.range_label))
     end
-    self:_open_viewer(meta.range_label, note_text, citations)
+    self:_open_html(html_note, citations)
 end
 
 function AIReadingSummary:_goto_citation(cite)
@@ -498,6 +572,17 @@ function AIReadingSummary:_goto_citation(cite)
     elseif cite.page then
         self.ui:handleEvent(Event:new("GotoPage", cite.page))
     end
+end
+
+function AIReadingSummary:_open_html(html, citations, focus_page)
+    HtmlViewer.show{
+        html = html,
+        citations = citations,
+        focus_page = focus_page,
+        font_size = self:_font_size(),
+        padding = self:_viewer_padding(),
+        on_goto = function(cite) self:_goto_citation(cite) end,
+    }
 end
 
 function AIReadingSummary:_open_viewer(title, text, citations, initial_page)
@@ -517,10 +602,11 @@ function AIReadingSummary:_open_record(record)
         return
     end
     self.ui:handleEvent(Event:new("CloseReaderMenu"))
-    local initial_page
-    if self:_cite_enabled() and #(record.citations or {}) > 0 then
+    local cite
+    local is_plot = (record.style_id == "plot" or not record.style_id)
+    if is_plot and #(record.citations or {}) > 0 then
         local current_page = self.ui:getCurrentPage()
-        local cite = Overlap.nearest_citation_for_page(record, current_page)
+        cite = Overlap.nearest_citation_for_page(record, current_page)
         if not cite and #(record.covered_chapters or {}) == 0 then
             local ok, title = pcall(function()
                 local toc = self.ui.toc
@@ -535,8 +621,12 @@ function AIReadingSummary:_open_record(record)
                 cite = Overlap.nearest_citation_for_title(record, title, current_page)
             end
         end
-        if cite then initial_page = PagedViewer.find_page_for_citation(text, cite.page) end
     end
+    if record.format == "html" then
+        self:_open_html(text, record.citations, cite and cite.page)
+        return
+    end
+    local initial_page = cite and PagedViewer.find_page_for_citation(text, cite.page)
     self:_open_viewer(record.range_label, text, record.citations, initial_page)
 end
 
@@ -575,7 +665,7 @@ function AIReadingSummary:_record_items()
 end
 
 function AIReadingSummary:_cite_enabled()
-    return self.settings:isTrue("cite_enabled")
+    return true
 end
 
 function AIReadingSummary:_after_items()
@@ -641,6 +731,121 @@ function AIReadingSummary:_clear_usage()
             self:_show_message(_("用量记录已清空。"), 4)
         end,
     })
+end
+
+function AIReadingSummary:_edit_font_size()
+    local spin = SpinWidget:new{
+        title_text = _("总结字体大小"),
+        info_text = _("调整 AI 总结浮窗的正文字号（默认 26）。"),
+        value = self:_font_size(),
+        value_min = 14,
+        value_max = 40,
+        value_step = 1,
+        default_value = DEFAULT_FONT_SIZE,
+        ok_text = _("保存"),
+        cancel_text = _("取消"),
+        callback = function(s)
+            self.settings:saveSetting("viewer_font_size", s.value)
+            self.settings:flush()
+            if G_reader_settings then
+                G_reader_settings:saveSetting("ai_summary_font_size", s.value)
+            end
+        end,
+    }
+    UIManager:show(spin)
+end
+
+function AIReadingSummary:_edit_viewer_padding()
+    local spin = SpinWidget:new{
+        title_text = _("总结窗口内边距"),
+        info_text = _("调整 AI 总结浮窗四周的留白内边距（默认 4）。"),
+        value = self:_viewer_padding(),
+        value_min = 0,
+        value_max = 32,
+        value_step = 2,
+        default_value = DEFAULT_VIEWER_PADDING,
+        ok_text = _("保存"),
+        cancel_text = _("取消"),
+        callback = function(s)
+            self.settings:saveSetting("viewer_padding", s.value)
+            self.settings:flush()
+        end,
+    }
+    UIManager:show(spin)
+end
+
+function AIReadingSummary:_edit_prior_context_chapters()
+    local spin = SpinWidget:new{
+        title_text = _("前置背景章数上限"),
+        info_text = _("最多携带多少章相邻的前置总结作为背景（默认 3 章）。"),
+        value = self:_prior_context_chapters(),
+        value_min = 1,
+        value_max = 10,
+        value_step = 1,
+        default_value = DEFAULT_PRIOR_CONTEXT_CHAPTERS,
+        ok_text = _("保存"),
+        cancel_text = _("取消"),
+        callback = function(s)
+            self.settings:saveSetting("prior_context_chapters", s.value)
+            self.settings:flush()
+        end,
+    }
+    UIManager:show(spin)
+end
+
+function AIReadingSummary:_edit_prior_context_chars()
+    local spin = SpinWidget:new{
+        title_text = _("前置背景字数上限"),
+        info_text = _("前置总结背景最多发送多少字（默认 4000 字）。"),
+        value = self:_prior_context_chars(),
+        value_min = 500,
+        value_max = 20000,
+        value_step = 500,
+        default_value = DEFAULT_PRIOR_CONTEXT_CHARS,
+        ok_text = _("保存"),
+        cancel_text = _("取消"),
+        callback = function(s)
+            self.settings:saveSetting("prior_context_chars", s.value)
+            self.settings:flush()
+        end,
+    }
+    UIManager:show(spin)
+end
+
+function AIReadingSummary:_edit_overlap_seconds()
+    local dialog
+    dialog = InputDialog:new{
+        title = _("重复确认间隔（秒）"),
+        input = tostring(self:_overlap_confirm_seconds()),
+        description = _("检测到与上次总结章节重复时，在此秒数内再次点击可直接继续。默认 10 秒，设为 0 则每次都需二次确认。"),
+        buttons = {
+            {
+                {
+                    text = _("取消"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("保存"),
+                    is_enter_default = true,
+                    callback = function()
+                        local value = tonumber(trim(dialog:getInputText()))
+                        if not value or value < 0 or value > 600 then
+                            self:_show_message(_("请输入 0-600 之间的秒数。"), 5)
+                            return
+                        end
+                        self.settings:saveSetting("overlap_confirm_seconds", math.floor(value))
+                        self.settings:flush()
+                        UIManager:close(dialog)
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
 end
 
 function AIReadingSummary:_edit_max_chars()
@@ -820,14 +1025,65 @@ function AIReadingSummary:addToMainMenu(menu_items)
                             end,
                         },
                         {
-                            text = _("原文引用与页码定位"),
-                            checked_func = function()
-                                return self:_cite_enabled()
+                            text_func = function()
+                                return T(_("重复确认间隔：%1 秒"), self:_overlap_confirm_seconds())
                             end,
                             keep_menu_open = true,
                             callback = function()
-                                self.settings:saveSetting("cite_enabled", not self:_cite_enabled())
+                                self:_edit_overlap_seconds()
+                            end,
+                        },
+                        {
+                            text_func = function()
+                                return T(_("笔记字体大小：%1"), self:_font_size())
+                            end,
+                            keep_menu_open = true,
+                            callback = function()
+                                self:_edit_font_size()
+                            end,
+                        },
+                        {
+                            text_func = function()
+                                return T(_("笔记窗口内边距：%1"), self:_viewer_padding())
+                            end,
+                            keep_menu_open = true,
+                            callback = function()
+                                self:_edit_viewer_padding()
+                            end,
+                        },
+                        {
+                            text = _("前置总结作背景"),
+                            checked_func = function()
+                                return self:_prior_context_enabled()
+                            end,
+                            keep_menu_open = true,
+                            callback = function()
+                                self.settings:saveSetting("prior_context_enabled", not self:_prior_context_enabled())
                                 self.settings:flush()
+                            end,
+                        },
+                        {
+                            text_func = function()
+                                return T(_("前置背景章数上限：%1 章"), self:_prior_context_chapters())
+                            end,
+                            enabled_func = function()
+                                return self:_prior_context_enabled()
+                            end,
+                            keep_menu_open = true,
+                            callback = function()
+                                self:_edit_prior_context_chapters()
+                            end,
+                        },
+                        {
+                            text_func = function()
+                                return T(_("前置背景字数上限：%1 字"), self:_prior_context_chars())
+                            end,
+                            enabled_func = function()
+                                return self:_prior_context_enabled()
+                            end,
+                            keep_menu_open = true,
+                            callback = function()
+                                self:_edit_prior_context_chars()
                             end,
                         },
                         {
@@ -842,7 +1098,7 @@ function AIReadingSummary:addToMainMenu(menu_items)
                 {
                     text = _("隐私与格式说明"),
                     enabled = false,
-                    help_text = _("只发送所选章节正文。总结以纯文本、空行和缩进排版，不使用 Markdown。"),
+                    help_text = _("只发送所选章节正文及可选的前置总结。浮窗以 HTML 排版并附页码跳转链接，同时保存纯文本书签笔记。"),
                 },
             }
         end,

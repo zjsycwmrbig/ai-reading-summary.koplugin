@@ -1,5 +1,7 @@
 *.luac
 .DS_Store
+._*
+*.tmp
 *.key
 *.json
 *.txt

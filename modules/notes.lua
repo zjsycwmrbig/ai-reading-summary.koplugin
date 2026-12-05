@@ -53,19 +53,21 @@ function Notes:_write_index(dir, data)
     os.rename(tmp, path)
 end
 
-function Notes:save(meta, text)
+-- text: plain text (used for the KOReader note); html: optional rich version saved as the sidecar.
+function Notes:save(meta, text, html)
     local dir = self:_dir()
     local stamp = os.date("%Y%m%d-%H%M%S")
     local base = safe_filename(
         string.format("%s_%s_%s", stamp, meta.style_id or "summary", meta.range_label or "")
     )
-    local text_path = dir .. "/" .. base .. ".txt"
+    local ext = html and ".html" or ".txt"
+    local text_path = dir .. "/" .. base .. ext
     local suffix = 2
     while lfs.attributes(text_path, "mode") == "file" do
-        text_path = dir .. "/" .. base .. "_" .. suffix .. ".txt"
+        text_path = dir .. "/" .. base .. "_" .. suffix .. ext
         suffix = suffix + 1
     end
-    write_file(text_path, text)
+    write_file(text_path, html or text)
 
     local annotation = {
         page = meta.anchor_xpointer,
@@ -107,6 +109,7 @@ function Notes:save(meta, text)
         batch_count = meta.batch_count,
         partial = meta.partial,
         covered_chapters = meta.covered_chapters,
+        format = html and "html" or nil,
     }
     data.records[#data.records + 1] = record
     self:_write_index(dir, data)

@@ -1,6 +1,8 @@
 -- Paged (non-scrolling) summary viewer. Page citations 〔第N页〕 are drawn with a
 -- dotted underline and can be tapped to jump to that page of the book.
 local Blitbuffer = require("ffi/blitbuffer")
+local CenterContainer = require("ui/widget/container/centercontainer")
+local Size = require("ui/size")
 local ButtonTable = require("ui/widget/buttontable")
 local Device = require("device")
 local Font = require("ui/font")
@@ -20,6 +22,12 @@ local _ = require("gettext")
 local Screen = Device.screen
 local FONT_NAME = "x_smallinfofont"
 local MARK_PATTERN = "〔第(%d+)页〕"
+
+-- Floating window (not fullscreen): taps outside it close the viewer.
+local function window_size()
+    local w, h = Screen:getWidth(), Screen:getHeight()
+    return math.floor(w * 0.92), math.floor(h * 0.84)
+end
 
 local function font_size()
     local size = G_reader_settings and G_reader_settings:readSetting("ai_summary_font_size")
@@ -62,24 +70,30 @@ local SummaryPage = InputContainer:extend{
 }
 
 function SummaryPage:init()
-    local width, height = Screen:getWidth(), Screen:getHeight()
+    local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
+    local width, height = window_size()
+    local border = Size.border.window
     local pad = Screen:scaleBySize(16)
-    self.dimen = Geom:new{ x = 0, y = 0, w = width, h = height }
+    self.dimen = Geom:new{ x = 0, y = 0, w = screen_w, h = screen_h }
+    self.window = Geom:new{
+        x = math.floor((screen_w - width) / 2), y = math.floor((screen_h - height) / 2),
+        w = width, h = height,
+    }
     self.marks = {}
 
     local title = TextWidget:new{
         text = string.format("%s", self.title),
         face = Font:getFace(FONT_NAME, font_size() - 2),
         bold = true,
-        max_width = width - 2 * pad,
+        max_width = width - 2 * pad - 2 * border,
     }
     local nav = ButtonTable:new{
-        width = width - 2 * pad,
+        width = width - 2 * pad - 2 * border,
         show_parent = self,
         buttons = {{
-            { text = "◀ " .. _("上一页"), enabled = self.index > 1, callback = self.on_prev },
+            { text = "◀ " .. (self.index > 1 and _("上一页") or _("关闭")), callback = self.on_prev },
             { text = string.format("%d / %d", self.index, self.total), enabled = false },
-            { text = _("下一页") .. " ▶", enabled = self.index < self.total, callback = self.on_next },
+            { text = (self.index < self.total and _("下一页") or _("关闭")) .. " ▶", callback = self.on_next },
             { text = _("关闭"), callback = self.on_close },
         }},
     }
@@ -113,10 +127,11 @@ function SummaryPage:init()
         used = used + row:getSize().h
     end
 
-    local fill = height - 2 * pad - title:getSize().h - nav:getSize().h - used - Screen:scaleBySize(12)
+    local fill = height - 2 * pad - 2 * border - title:getSize().h - nav:getSize().h - used - Screen:scaleBySize(12)
     self.frame = FrameContainer:new{
         background = Blitbuffer.COLOR_WHITE,
-        bordersize = 0,
+        bordersize = border,
+        radius = Size.radius.window,
         padding = pad,
         VerticalGroup:new{
             align = "left",
@@ -127,9 +142,9 @@ function SummaryPage:init()
             nav,
         },
     }
-    self[1] = self.frame
+    self[1] = CenterContainer:new{ dimen = self.dimen, self.frame }
 
-    local full = Geom:new{ x = 0, y = 0, w = width, h = height }
+    local full = Geom:new{ x = 0, y = 0, w = screen_w, h = screen_h }
     self.ges_events = {
         TapPage = { GestureRange:new{ ges = "tap", range = full } },
         SwipePage = { GestureRange:new{ ges = "swipe", range = full } },
@@ -145,7 +160,7 @@ function SummaryPage:init()
 end
 
 function SummaryPage:onShow()
-    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    UIManager:setDirty(self, function() return "ui", self.window end)
     return true
 end
 
@@ -155,6 +170,11 @@ end
 
 function SummaryPage:onTapPage(_arg, ges)
     local pos = ges.pos
+    -- tap outside the floating window closes it
+    if not pos:intersectWith(self.window) then
+        self.on_close()
+        return true
+    end
     local slop = Screen:scaleBySize(8)
     for _i, mark in ipairs(self.marks) do
         local r = mark.rect
@@ -168,18 +188,18 @@ function SummaryPage:onTapPage(_arg, ges)
     local nav_dimen = self.nav and self.nav.dimen
     if nav_dimen and pos.y >= nav_dimen.y - Screen:scaleBySize(4) then return false end
     if pos.x < Screen:getWidth() / 3 then
-        if self.on_prev and self.index > 1 then self.on_prev() end
+        if self.on_prev then self.on_prev() end
     else
-        if self.on_next and self.index < self.total then self.on_next() end
+        if self.on_next then self.on_next() end
     end
     return true
 end
 
 function SummaryPage:onSwipePage(_arg, ges)
     if ges.direction == "west" then
-        if self.on_next and self.index < self.total then self.on_next() end
+        if self.on_next then self.on_next() end
     elseif ges.direction == "east" then
-        if self.on_prev and self.index > 1 then self.on_prev() end
+        if self.on_prev then self.on_prev() end
     else
         UIManager:setDirty(nil, "full")
         return false
@@ -193,12 +213,12 @@ function SummaryPage:onMultiSwipePage()
 end
 
 function SummaryPage:onNextPage()
-    if self.on_next and self.index < self.total then self.on_next() end
+    if self.on_next then self.on_next() end
     return true
 end
 
 function SummaryPage:onPrevPage()
-    if self.on_prev and self.index > 1 then self.on_prev() end
+    if self.on_prev then self.on_prev() end
     return true
 end
 
@@ -210,7 +230,8 @@ end
 local PagedViewer = {}
 
 local function capacity(face)
-    local width, height = Screen:getWidth(), Screen:getHeight()
+    local width, height = window_size()
+    local border = Size.border.window
     local pad = Screen:scaleBySize(16)
     local sample = TextWidget:new{ text = "汉", face = face }
     local cell = sample:getSize()
@@ -219,13 +240,13 @@ local function capacity(face)
     local title_h = title:getSize().h
     title:free()
     local nav = ButtonTable:new{
-        width = width - 2 * pad,
+        width = width - 2 * pad - 2 * border,
         buttons = {{ { text = _("关闭"), callback = function() end } }},
     }
     local nav_h = nav:getSize().h
     nav:free()
-    local units = math.floor((width - 2 * pad) / (cell.w * 0.56))
-    local avail = height - 2 * pad - title_h - nav_h - Screen:scaleBySize(24)
+    local units = math.floor((width - 2 * pad - 2 * border) / (cell.w * 0.56))
+    local avail = height - 2 * pad - 2 * border - title_h - nav_h - Screen:scaleBySize(24)
     local rows = math.floor(avail / cell.h)
     return units, rows
 end
@@ -261,8 +282,13 @@ function PagedViewer.show(opts)
     end
 
     local function show_page(n)
+        -- paging before the first page or after the last page closes the viewer
+        if n < 1 or n > #pages then
+            close()
+            return
+        end
         close()
-        index = math.max(1, math.min(#pages, n))
+        index = n
         viewer = SummaryPage:new{
             title = opts.title,
             text = pages[index],

@@ -402,33 +402,133 @@ function Chapters:_page_offsets(chapter)
     return offsets
 end
 
+local UTF8_CHAR = "[%z\1-\127\194-\244][\128-\191]*"
+
+local IGNORED_PUNCT = {
+    [" "] = true, ["\t"] = true, ["\r"] = true, ["\n"] = true, ["　"] = true,
+    ["，"] = true, ["。"] = true, ["、"] = true, ["；"] = true, ["："] = true,
+    ["？"] = true, ["！"] = true, ["“"] = true, ["”"] = true, ["‘"] = true,
+    ["’"] = true, ["「"] = true, ["」"] = true, ["『"] = true, ["』"] = true,
+    ["（"] = true, ["）"] = true, ["—"] = true, ["…"] = true, ["《"] = true,
+    ["》"] = true, ["·"] = true, [","] = true, ["."] = true, [";"] = true,
+    [":"] = true, ["?"] = true, ["!"] = true, ['"'] = true, ["'"] = true,
+    ["("] = true, [")"] = true, ["-"] = true,
+}
+
+local function utf8_chars(text)
+    local chars = {}
+    for ch in tostring(text or ""):gmatch(UTF8_CHAR) do
+        chars[#chars + 1] = ch
+    end
+    return chars
+end
+
+local function normalize_for_match(text)
+    local out = {}
+    local byte_to_char = {}
+    local byte_pos = 1
+    local orig_char = 0
+    for ch in tostring(text or ""):gmatch(UTF8_CHAR) do
+        if not IGNORED_PUNCT[ch] then
+            out[#out + 1] = ch
+            byte_to_char[byte_pos] = orig_char
+            byte_pos = byte_pos + #ch
+        end
+        orig_char = orig_char + 1
+    end
+    return {
+        text = table.concat(out),
+        byte_to_char = byte_to_char,
+    }
+end
+
+local function build_norm_candidates(quote)
+    local norm = normalize_for_match(quote).text
+    local chars = utf8_chars(norm)
+    local n = #chars
+    if n < 4 then return {} end
+
+    local candidates = {}
+    local seen = {}
+    local function add_slice(first, last)
+        if first < 1 or last > n or first > last or (last - first + 1) < 4 then return end
+        local slice = table.concat(chars, "", first, last)
+        if not seen[slice] then
+            seen[slice] = true
+            candidates[#candidates + 1] = slice
+        end
+    end
+
+    add_slice(1, n)
+    for _i, len in ipairs({ 8, 6, 5 }) do
+        if n > len then
+            add_slice(1, len)
+            if len == 6 and n > len + 2 then
+                local mid = math.floor((n - len) / 2) + 1
+                add_slice(mid, mid + len - 1)
+            end
+            add_slice(n - len + 1, n)
+        end
+    end
+    return candidates
+end
+
 -- Locate verbatim quotes by finding them in the extracted chapter text and mapping
 -- the character offset to a page. Fast, in-process, does not move the reading position.
 -- Returns map quote -> { page, xpointer }.
 function Chapters:locate_quotes(quotes, chapters)
     local result = {}
     local cache = {}
+    local norm_cache = {}
+    local list = chapters or {}
+
+    local function page_for_offset(index, chapter, char_offset)
+        if not cache[index] then
+            local ok, offsets = pcall(self._page_offsets, self, chapter)
+            cache[index] = ok and offsets or { { page = chapter.page, chars = 0, xpointer = chapter.xpointer } }
+        end
+        local hit = cache[index][1]
+        for _k, entry in ipairs(cache[index]) do
+            if entry.chars <= char_offset then hit = entry else break end
+        end
+        return { page = hit.page, xpointer = hit.xpointer }
+    end
+
+    local function chapter_norm(index, chapter)
+        if not norm_cache[index] then
+            norm_cache[index] = normalize_for_match(chapter.text)
+        end
+        return norm_cache[index]
+    end
+
     for _i, quote in ipairs(quotes) do
-        local candidates = { quote }
-        local n = Paginate.char_count(quote)
-        if n > 8 then candidates[#candidates + 1] = Paginate.split_chars(quote, 8)[1] end
-        if n > 5 then candidates[#candidates + 1] = Paginate.split_chars(quote, 5)[1] end
-        for _j, needle in ipairs(candidates) do
-            if result[quote] then break end
-            for index, chapter in ipairs(chapters or {}) do
-                local at = chapter.text and chapter.text:find(needle, 1, true)
-                if at and chapter.page and chapter.xpointer then
+        -- Tier 1: exact substring match in raw chapter text
+        for index, chapter in ipairs(list) do
+            if chapter.text and chapter.page and chapter.xpointer then
+                local at = chapter.text:find(quote, 1, true)
+                if at then
                     local k = Paginate.char_count(chapter.text:sub(1, at - 1))
-                    if not cache[index] then
-                        local ok, offsets = pcall(self._page_offsets, self, chapter)
-                        cache[index] = ok and offsets or { { page = chapter.page, chars = 0, xpointer = chapter.xpointer } }
-                    end
-                    local hit = cache[index][1]
-                    for _k, entry in ipairs(cache[index]) do
-                        if entry.chars <= k then hit = entry else break end
-                    end
-                    result[quote] = { page = hit.page, xpointer = hit.xpointer }
+                    result[quote] = page_for_offset(index, chapter, k)
                     break
+                end
+            end
+        end
+
+        -- Tier 2 & 3: punctuation/whitespace-stripped exact match, then shorter slices
+        if not result[quote] then
+            local candidates = build_norm_candidates(quote)
+            for _j, needle in ipairs(candidates) do
+                if result[quote] then break end
+                for index, chapter in ipairs(list) do
+                    if chapter.text and chapter.page and chapter.xpointer then
+                        local norm = chapter_norm(index, chapter)
+                        local at = norm.text:find(needle, 1, true)
+                        local k = at and norm.byte_to_char[at]
+                        if k ~= nil then
+                            result[quote] = page_for_offset(index, chapter, k)
+                            break
+                        end
+                    end
                 end
             end
         end

@@ -1,7 +1,7 @@
 local UIManager = require("ui/uimanager")
+local ffiutil = require("ffi/util")
 local logger = require("logger")
 local rapidjson = require("rapidjson")
-local Trapper = require("ui/trapper")
 
 local DeepSeek = {}
 DeepSeek.__index = DeepSeek
@@ -28,6 +28,59 @@ function DeepSeek._read_key(path)
     return key ~= "" and key or nil
 end
 
+local function run_background_request(task, on_done)
+    local pid, parent_read_fd = ffiutil.runInSubProcess(function(_pid, child_write_fd)
+        local ok, res = pcall(task)
+        local payload = ok and res or { ok = false, error = tostring(res) }
+        local encoded_ok, encoded = pcall(rapidjson.encode, payload)
+        if not encoded_ok then
+            encoded = rapidjson.encode({ ok = false, error = tostring(encoded) })
+        end
+        ffiutil.writeToFD(child_write_fd, encoded, true)
+    end, true)
+
+    if not pid then
+        local ok, res = pcall(task)
+        on_done(ok and res or { ok = false, error = tostring(res) })
+        return
+    end
+
+    local interval = 0.15
+    local checks = 0
+    local function poll()
+        checks = checks + 1
+        if interval < 0.5 and checks % 10 == 0 then
+            interval = math.min(0.5, interval * 1.5)
+        end
+        local done = ffiutil.isSubProcessDone(pid)
+        local ready = parent_read_fd and ffiutil.getNonBlockingReadSize(parent_read_fd) ~= 0
+        if done or ready then
+            local raw = ""
+            if ready then
+                raw = ffiutil.readAllFromFD(parent_read_fd)
+            elseif parent_read_fd then
+                ffiutil.readAllFromFD(parent_read_fd)
+            end
+            if not done then
+                local function collect()
+                    if not ffiutil.isSubProcessDone(pid) then
+                        UIManager:scheduleIn(1, collect)
+                    end
+                end
+                UIManager:scheduleIn(1, collect)
+            end
+            local parsed = raw ~= "" and rapidjson.decode(raw) or nil
+            if type(parsed) ~= "table" then
+                parsed = { ok = false, error = "无法读取 DeepSeek 响应" }
+            end
+            on_done(parsed)
+            return
+        end
+        UIManager:scheduleIn(interval, poll)
+    end
+    UIManager:scheduleIn(interval, poll)
+end
+
 function DeepSeek:summarize(opts, callback)
     local api_key = DeepSeek._read_key(self.key_file)
     if not api_key then
@@ -46,57 +99,46 @@ function DeepSeek:summarize(opts, callback)
 
     UIManager:initLooper()
     if not UIManager.looper then
-        -- Keep the desktop fallback off the UI thread as well.
-        Trapper:wrap(function()
-            local completed, result
-            local ok, err = pcall(function()
-                completed, result = Trapper:dismissableRunInSubprocess(function()
-                local ltn12 = require("ltn12")
-                local https = require("ssl.https")
-                local chunks = {}
-                local started = os.time()
-                local response, code, headers, status = https.request{
-                    url = self.endpoint,
-                    method = "POST",
-                    headers = {
-                        ["Authorization"] = "Bearer " .. api_key,
-                        ["Content-Type"] = "application/json",
-                        ["Content-Length"] = tostring(#body),
-                    },
-                    source = ltn12.source.string(body),
-                    sink = ltn12.sink.table(chunks),
-                }
-                local response_body = table.concat(chunks)
-                if not code or tonumber(code) ~= 200 then
-                    return {
-                        ok = false,
-                        error = string.format("DeepSeek 返回 HTTP %s", tostring(code or status or response)),
-                    }
-                end
-                local payload = rapidjson.decode(response_body)
-                local choice = payload and payload.choices and payload.choices[1]
-                local content = choice and choice.message and choice.message.content
-                if not content or content == "" then
-                    return { ok = false, error = "DeepSeek 返回了空总结" }
-                end
+        -- Run off the UI thread without TrapWidget so taps and page turns never cancel the request.
+        run_background_request(function()
+            local ltn12 = require("ltn12")
+            local https = require("ssl.https")
+            local chunks = {}
+            local started = os.time()
+            local response, code, _headers, status = https.request{
+                url = self.endpoint,
+                method = "POST",
+                headers = {
+                    ["Authorization"] = "Bearer " .. api_key,
+                    ["Content-Type"] = "application/json",
+                    ["Content-Length"] = tostring(#body),
+                },
+                source = ltn12.source.string(body),
+                sink = ltn12.sink.table(chunks),
+            }
+            local response_body = table.concat(chunks)
+            if not code or tonumber(code) ~= 200 then
                 return {
-                    ok = true,
-                    content = content,
-                    usage = payload.usage or {},
-                    model = payload.model or self.model,
-                    response_id = payload.id,
-                    elapsed_sec = os.time() - started,
+                    ok = false,
+                    error = string.format("DeepSeek 返回 HTTP %s", tostring(code or status or response)),
                 }
-                end)
-            end)
-            if not ok then
-                logger.err("ai-reading-summary: desktop request failed", err)
-                callback(false, tostring(err))
-                return
             end
-            if not completed then
-                callback(false, "DeepSeek 请求已取消")
-            elseif type(result) ~= "table" then
+            local payload = rapidjson.decode(response_body)
+            local choice = payload and payload.choices and payload.choices[1]
+            local content = choice and choice.message and choice.message.content
+            if not content or content == "" then
+                return { ok = false, error = "DeepSeek 返回了空总结" }
+            end
+            return {
+                ok = true,
+                content = content,
+                usage = payload.usage or {},
+                model = payload.model or self.model,
+                response_id = payload.id,
+                elapsed_sec = os.time() - started,
+            }
+        end, function(result)
+            if type(result) ~= "table" then
                 callback(false, "无法读取 DeepSeek 响应")
             elseif not result.ok then
                 callback(false, result.error or "网络请求失败")
